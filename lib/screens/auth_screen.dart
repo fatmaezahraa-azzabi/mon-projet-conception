@@ -1,11 +1,16 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:local_auth/local_auth.dart';
+import '../services/api_service.dart';
 import '../theme/app_theme.dart';
+import '../widgets/face_camera_preview.dart';
 import '../widgets/shared_widgets.dart';
 
 // ══════════════════════════════════════════════════════════
-// AUTH SCREEN – iPhone-style: Face ID first → password fallback
-// Single unified screen for login/register
+// AUTH SCREEN – Face ID en premier → Inscription ou Connexion
+// Puis redirection vers Activation Localisation (/permissions)
 // ══════════════════════════════════════════════════════════
 class AuthScreen extends StatefulWidget {
   const AuthScreen({super.key});
@@ -14,13 +19,26 @@ class AuthScreen extends StatefulWidget {
   State<AuthScreen> createState() => _AuthScreenState();
 }
 
-class _AuthScreenState extends State<AuthScreen>
-    with TickerProviderStateMixin {
-  // ── State ──
+class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
+  final LocalAuthentication _localAuth = LocalAuthentication();
+
+  // ── Mode : true = Inscription, false = Connexion (Login) ──
+  bool _isRegisterMode = true;
   bool _isScanning = false;
   bool _faceIdFailed = false;
+  bool _isLoading = false;
   bool _obscurePass = true;
   bool _obscureConfirm = true;
+  String? _statusMessage;
+  String? _errorMessage;
+
+  // ── Champs formulaire ──
+  final _nomCtrl = TextEditingController();
+  final _prenomCtrl = TextEditingController();
+  final _passwordCtrl = TextEditingController();
+  final _confirmPasswordCtrl = TextEditingController();
+  final _matriculeCtrl = TextEditingController(text: 'SF-8924');
+  String _selectedZoneDepart = 'Sfax';
 
   // ── Animation controllers ──
   late AnimationController _scanController;
@@ -53,10 +71,10 @@ class _AuthScreenState extends State<AuthScreen>
 
     _fallbackSlide = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 500),
+      duration: const Duration(milliseconds: 450),
     );
     _slideAnim = Tween<Offset>(
-      begin: const Offset(0, 0.3),
+      begin: const Offset(0, 0.2),
       end: Offset.zero,
     ).animate(CurvedAnimation(parent: _fallbackSlide, curve: Curves.easeOut));
 
@@ -65,8 +83,8 @@ class _AuthScreenState extends State<AuthScreen>
       duration: const Duration(seconds: 4),
     )..repeat();
 
-    // Auto-attempt Face ID on open (like iPhone)
-    Future.delayed(const Duration(milliseconds: 500), () {
+    // Face ID s'ouvre en premier automatiquement
+    Future.delayed(const Duration(milliseconds: 400), () {
       _attemptFaceId();
     });
   }
@@ -77,34 +95,193 @@ class _AuthScreenState extends State<AuthScreen>
     _pulseController.dispose();
     _fallbackSlide.dispose();
     _waveController.dispose();
+    _nomCtrl.dispose();
+    _prenomCtrl.dispose();
+    _passwordCtrl.dispose();
+    _confirmPasswordCtrl.dispose();
+    _matriculeCtrl.dispose();
     super.dispose();
   }
 
-  void _attemptFaceId() {
+  void _switchMode(bool registerMode) {
     setState(() {
-      _isScanning = true;
-      _faceIdFailed = false;
+      _isRegisterMode = registerMode;
+      _errorMessage = null;
     });
-    _fallbackSlide.reset();
-    _scanController.repeat();
-
-    // Simulate Face ID attempt (3s) → fail → show password
-    Future.delayed(const Duration(seconds: 3), () {
-      if (mounted && _isScanning) {
-        _scanController.stop();
-        setState(() {
-          _isScanning = false;
-          _faceIdFailed = true;
-        });
-        _fallbackSlide.forward();
-      }
-    });
+    // Relance la reconnaissance faciale en premier lors du changement de mode
+    _attemptFaceId();
   }
 
-  void _onFaceIdSuccess() {
+  // Updated Face ID attempt with longer timeout and retry loop
+Future<void> _attemptFaceId() async {
+  setState(() {
+    _isScanning = true;
+    _faceIdFailed = false;
+    _errorMessage = null;
+    _statusMessage = 'Reconnaissance faciale en cours...';
+  });
+  _fallbackSlide.reset();
+  _scanController.repeat();
+
+  const int maxWaitSeconds = 15; // allow up to 15 s for detection
+  final DateTime start = DateTime.now();
+
+  while (true) {
+    try {
+      // give the scanner UI time to appear
+      await Future.delayed(const Duration(milliseconds: 1400));
+      if (!mounted) return;
+
+      final savedUser = await ApiService.getSavedFaceIdUser();
+      bool didAuthenticate = false;
+
+      if (!kIsWeb) {
+        final bool canCheckBiometrics = await _localAuth.canCheckBiometrics;
+        final bool isDeviceSupported = await _localAuth.isDeviceSupported();
+        if (canCheckBiometrics && isDeviceSupported) {
+          didAuthenticate = await _localAuth.authenticate(
+            localizedReason: _isRegisterMode
+                ? 'Scanner votre visage pour l\'inscription Face ID 7outnet'
+                : 'Authentifiez-vous avec Face ID pour vous connecter',
+            options: const AuthenticationOptions(
+              biometricOnly: false,
+              stickyAuth: true,
+            ),
+          );
+        }
+      } else {
+        // Web fallback: if a user is already saved, consider it authenticated
+        if (!_isRegisterMode && savedUser != null && savedUser.isNotEmpty) {
+          didAuthenticate = true;
+        }
+      }
+
+      if (!mounted) return;
+
+      if (didAuthenticate) {
+        final res = await ApiService.loginFaceId();
+        if (!mounted) return;
+        if (res['success'] == true) {
+          setState(() {
+            _isScanning = false;
+            _statusMessage =
+                'Visage reconnu : ${res['data']?['nom_complet'] ?? savedUser} ✅';
+          });
+          await Future.delayed(const Duration(milliseconds: 500));
+          _navigateToPermissions();
+          return; // success – exit the loop
+        } else {
+          _onFaceIdFallback(
+            res['error'] ??
+                'Aucun compte associé · Complétez le formulaire ci-dessous',
+          );
+        }
+      } else {
+        _onFaceIdFallback(
+          _isRegisterMode
+              ? 'Visage non reconnu · Remplissez le formulaire d\'inscription'
+              : 'Visage non reconnu · Connectez-vous avec Nom, Prénom et Mot de passe',
+        );
+      }
+    } on PlatformException {
+      _onFaceIdFallback(
+          'Face ID non disponible · Utilisez le formulaire ci-dessous');
+    } catch (_) {
+      _onFaceIdFallback('Visage non détecté · Utilisez le formulaire ci-dessous');
+    }
+
+    // check elapsed time – retry if we still have time left
+    final int elapsed = DateTime.now().difference(start).inSeconds;
+    if (elapsed >= maxWaitSeconds) {
+      // timeout reached – stop retrying
+      return;
+    }
+    // small back‑off before next attempt
+    await Future.delayed(const Duration(seconds: 2));
+  }
+}
+
+
+  void _onFaceIdFallback(String reason) {
+    if (!mounted) return;
     _scanController.stop();
-    setState(() => _isScanning = false);
+    setState(() {
+      _isScanning = false;
+      _faceIdFailed = true;
+      _statusMessage = reason;
+    });
+    _fallbackSlide.forward();
+  }
+
+  void _navigateToPermissions() {
+    _scanController.stop();
+    if (!mounted) return;
     Navigator.pushReplacementNamed(context, '/permissions');
+  }
+
+  Future<void> _submitAuth() async {
+    final nom = _nomCtrl.text.trim();
+    final prenom = _prenomCtrl.text.trim();
+    final password = _passwordCtrl.text.trim();
+    final confirmPassword = _confirmPasswordCtrl.text.trim();
+    final matricule = _matriculeCtrl.text.trim();
+
+    if (nom.isEmpty || prenom.isEmpty || password.isEmpty) {
+      setState(() => _errorMessage = 'Veuillez saisir votre nom, prénom et mot de passe.');
+      return;
+    }
+
+    if (_isRegisterMode) {
+      if (matricule.isEmpty) {
+        setState(() => _errorMessage = 'Veuillez saisir la matricule du bateau.');
+        return;
+      }
+      if (password != confirmPassword) {
+        setState(() => _errorMessage = 'Les deux mots de passe ne correspondent pas.');
+        return;
+      }
+    }
+
+    setState(() {
+      _isLoading = true;
+      _errorMessage = null;
+    });
+
+    try {
+      final Map<String, dynamic> res;
+      if (_isRegisterMode) {
+        res = await ApiService.register(
+          nom: nom,
+          prenom: prenom,
+          password: password,
+          matriculeBateau: matricule,
+          zoneDepart: _selectedZoneDepart,
+          enableFaceId: true,
+        );
+      } else {
+        res = await ApiService.login(
+          nom: nom,
+          prenom: prenom,
+          password: password,
+        );
+      }
+
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+
+      if (res['success'] == true) {
+        _navigateToPermissions();
+      } else {
+        setState(() => _errorMessage = res['error'] ?? 'Erreur de connexion au serveur');
+      }
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _isLoading = false;
+        _errorMessage =
+            'Backend inaccessible. Vérifiez que python main.py tourne sur le port 8000.';
+      });
+    }
   }
 
   @override
@@ -112,44 +289,41 @@ class _AuthScreenState extends State<AuthScreen>
     return Scaffold(
       body: Stack(
         children: [
-          // ── Background gradient + bubbles ──
           const BubbleBackground(child: SizedBox.expand()),
-
-          // ── Bottom wave decoration ──
           Positioned(
             bottom: 0,
             left: 0,
             right: 0,
-            height: 120,
+            height: 110,
             child: AnimatedBuilder(
               animation: _waveController,
               builder: (ctx, _) => CustomPaint(
                 painter: WavePainter(
                   animValue: _waveController.value,
                   color: AppTheme.primary.withValues(alpha: 0.06),
-                  amplitude: 15,
+                  amplitude: 14,
                 ),
               ),
             ),
           ),
-
-          // ── Main content ──
           SafeArea(
             child: Column(
               children: [
                 const StatusBarWidget(),
                 Expanded(
                   child: SingleChildScrollView(
-                    padding: const EdgeInsets.symmetric(horizontal: 24),
+                    padding: const EdgeInsets.symmetric(horizontal: 22),
                     child: Column(
                       children: [
-                        const SizedBox(height: 40),
+                        const SizedBox(height: 16),
                         _buildLogo(),
-                        const SizedBox(height: 32),
+                        const SizedBox(height: 16),
+                        _buildModeBar(),
+                        const SizedBox(height: 18),
                         _buildFaceIdArea(),
-                        const SizedBox(height: 24),
-                        if (_faceIdFailed) _buildPasswordFallback(),
-                        const SizedBox(height: 40),
+                        const SizedBox(height: 18),
+                        if (_faceIdFailed) _buildAuthForm(),
+                        const SizedBox(height: 36),
                       ],
                     ),
                   ),
@@ -162,239 +336,222 @@ class _AuthScreenState extends State<AuthScreen>
     );
   }
 
-  // ── 7outnet Logo ──
   Widget _buildLogo() {
     return Column(
       children: [
-        // Logo image
         Container(
-          width: 120,
-          height: 120,
+          width: 82,
+          height: 82,
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(30),
+            borderRadius: BorderRadius.circular(22),
             boxShadow: [
               BoxShadow(
                 color: AppTheme.primary.withValues(alpha: 0.15),
-                blurRadius: 30,
-                spreadRadius: 5,
+                blurRadius: 20,
+                spreadRadius: 3,
               ),
             ],
           ),
           child: ClipRRect(
-            borderRadius: BorderRadius.circular(30),
-            child: Image.asset(
-              'assets/images/logo_7outnet.png',
-              fit: BoxFit.contain,
-            ),
+            borderRadius: BorderRadius.circular(22),
+            child: Image.asset('assets/images/logo_7outnet.png', fit: BoxFit.contain),
           ),
         ),
-        const SizedBox(height: 20),
+        const SizedBox(height: 10),
         Text(
           '7outnet',
           style: GoogleFonts.inter(
             color: AppTheme.textPrimary,
-            fontSize: 32,
+            fontSize: 28,
             fontWeight: FontWeight.w800,
-            letterSpacing: 1.0,
           ),
         ),
-        const SizedBox(height: 6),
         Text(
-          'SmartFish · Connexion Pêcheur',
+          _isRegisterMode ? 'Inscription Pêcheur' : 'Connexion Pêcheur',
           style: GoogleFonts.inter(
             color: AppTheme.textSecondary,
-            fontSize: 14,
+            fontSize: 13,
+            fontWeight: FontWeight.w500,
           ),
         ),
       ],
     );
   }
 
-  // ── Face ID Area ──
+  Widget _buildModeBar() {
+    return Container(
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: AppTheme.surfaceLight,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AppTheme.cardBorder),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: _modeTab('Inscription', _isRegisterMode, () => _switchMode(true)),
+          ),
+          Expanded(
+            child: _modeTab('J\'ai déjà un compte', !_isRegisterMode, () => _switchMode(false)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _modeTab(String title, bool active, VoidCallback onTap) {
+    return GestureDetector(
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 200),
+        padding: const EdgeInsets.symmetric(vertical: 10),
+        decoration: BoxDecoration(
+          color: active ? AppTheme.primary : Colors.transparent,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Center(
+          child: Text(
+            title,
+            style: GoogleFonts.inter(
+              color: active ? Colors.white : AppTheme.textSecondary,
+              fontSize: 12.5,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildFaceIdArea() {
     return AnimatedBuilder(
       animation: _pulseAnimation,
       builder: (context, child) {
         return Column(
           children: [
-            // Face frame
             Stack(
               alignment: Alignment.center,
               children: [
-                // Outer pulse ring
                 if (_isScanning)
                   Container(
-                    width: 190 + (_pulseAnimation.value * 20),
-                    height: 190 + (_pulseAnimation.value * 20),
+                    width: 144 + (_pulseAnimation.value * 18),
+                    height: 144 + (_pulseAnimation.value * 18),
                     decoration: BoxDecoration(
                       shape: BoxShape.circle,
                       border: Border.all(
-                        color: AppTheme.primary.withValues(
-                            alpha: 0.15 * _pulseAnimation.value),
+                        color: AppTheme.primary.withValues(alpha: 0.16 * _pulseAnimation.value),
                         width: 2,
                       ),
                     ),
                   ),
-                // Middle ring
-                if (_isScanning)
-                  Container(
-                    width: 175 + (_pulseAnimation.value * 10),
-                    height: 175 + (_pulseAnimation.value * 10),
+                GestureDetector(
+                  onTap: _isScanning ? null : _attemptFaceId,
+                  child: Container(
+                    width: 124,
+                    height: 124,
                     decoration: BoxDecoration(
-                      shape: BoxShape.circle,
+                      borderRadius: BorderRadius.circular(26),
+                      color: AppTheme.surfaceLight,
                       border: Border.all(
-                        color: AppTheme.primary.withValues(
-                            alpha: 0.08 * _pulseAnimation.value),
-                        width: 1.5,
-                      ),
-                    ),
-                  ),
-                // Face bracket container
-                Container(
-                  width: 160,
-                  height: 160,
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(32),
-                    color: AppTheme.surfaceLight,
-                    border: Border.all(
-                      color: _isScanning
-                          ? AppTheme.primary.withValues(
-                              alpha: _pulseAnimation.value)
-                          : _faceIdFailed
-                              ? AppTheme.pinkAccent.withValues(alpha: 0.4)
-                              : AppTheme.cardBorder,
-                      width: _isScanning ? 2.5 : 1.5,
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: AppTheme.primary.withValues(alpha: 0.1),
-                        blurRadius: 20,
-                        spreadRadius: 2,
-                      ),
-                    ],
-                  ),
-                  child: Stack(
-                    children: [
-                      // Corner brackets
-                      ..._buildCorners(
-                        _isScanning
-                            ? AppTheme.primary
+                        color: _isScanning
+                            ? AppTheme.primary.withValues(alpha: _pulseAnimation.value)
                             : _faceIdFailed
-                                ? AppTheme.pinkAccent
-                                : AppTheme.primaryLight,
-                        36,
-                        3,
-                        12,
+                                ? AppTheme.pinkAccent.withValues(alpha: 0.4)
+                                : AppTheme.cardBorder,
+                        width: _isScanning ? 2.5 : 1.5,
                       ),
-                      // Face icon
-                      Center(
-                        child: Icon(
-                          _faceIdFailed
-                              ? Icons.face_retouching_off
-                              : Icons.face_retouching_natural_rounded,
-                          size: 72,
-                          color: _isScanning
-                              ? AppTheme.primary.withValues(
-                                  alpha: _pulseAnimation.value)
+                    ),
+                    child: Stack(
+                      children: [
+                        if (_isScanning && kIsWeb)
+                          Positioned.fill(
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(24),
+                              child: const FaceCameraPreview(),
+                            ),
+                          ),
+                        ..._buildCorners(
+                          _isScanning
+                              ? AppTheme.primary
                               : _faceIdFailed
-                                  ? AppTheme.pinkAccent.withValues(alpha: 0.6)
-                                  : AppTheme.primaryLight.withValues(alpha: 0.5),
+                                  ? AppTheme.pinkAccent
+                                  : AppTheme.primaryLight,
+                          26,
+                          3,
+                          10,
                         ),
-                      ),
-                      // Scan line
-                      if (_isScanning)
-                        AnimatedBuilder(
-                          animation: _scanAnimation,
-                          builder: (ctx, _) => Positioned(
-                            top: _scanAnimation.value * 150,
-                            left: 10,
-                            right: 10,
-                            child: Container(
-                              height: 3,
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(2),
-                                gradient: LinearGradient(
-                                  colors: [
-                                    AppTheme.primary.withValues(alpha: 0),
-                                    AppTheme.primary,
-                                    AppTheme.primary.withValues(alpha: 0),
-                                  ],
-                                ),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: AppTheme.primary.withValues(alpha: 0.5),
-                                    blurRadius: 8,
+                        Center(
+                          child: Icon(
+                            _faceIdFailed
+                                ? Icons.face_retouching_off
+                                : Icons.face_retouching_natural_rounded,
+                            size: 54,
+                            color: _isScanning
+                                ? AppTheme.primary.withValues(alpha: _pulseAnimation.value)
+                                : _faceIdFailed
+                                    ? AppTheme.pinkAccent.withValues(alpha: 0.7)
+                                    : AppTheme.primaryLight,
+                          ),
+                        ),
+                        if (_isScanning)
+                          AnimatedBuilder(
+                            animation: _scanAnimation,
+                            builder: (ctx, _) => Positioned(
+                              top: _scanAnimation.value * 112,
+                              left: 10,
+                              right: 10,
+                              child: Container(
+                                height: 3,
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(2),
+                                  gradient: LinearGradient(
+                                    colors: [
+                                      AppTheme.primary.withValues(alpha: 0),
+                                      AppTheme.primary,
+                                      AppTheme.primary.withValues(alpha: 0),
+                                    ],
                                   ),
-                                ],
+                                ),
                               ),
                             ),
                           ),
-                        ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ],
             ),
-            const SizedBox(height: 20),
-            // Status label
+            const SizedBox(height: 10),
             Text(
-              _isScanning
-                  ? 'Reconnaissance faciale en cours…'
-                  : _faceIdFailed
-                      ? 'Face ID non détecté'
-                      : 'Regardez votre écran',
+              _statusMessage ?? 'Scan Face ID...',
+              textAlign: TextAlign.center,
               style: GoogleFonts.inter(
-                color: _isScanning
-                    ? AppTheme.primary
-                    : _faceIdFailed
-                        ? AppTheme.pinkAccent
-                        : AppTheme.textPrimary,
-                fontSize: 16,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              _isScanning
-                  ? 'Regardez votre écran pour vous connecter'
-                  : _faceIdFailed
-                      ? 'Utilisez votre mot de passe pour continuer'
-                      : 'Connexion automatique via Face ID',
-              style: GoogleFonts.inter(
-                color: AppTheme.textSecondary,
-                fontSize: 13,
+                color: _isScanning ? AppTheme.primary : AppTheme.textSecondary,
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
               ),
             ),
             if (_faceIdFailed) ...[
-              const SizedBox(height: 14),
+              const SizedBox(height: 8),
               GestureDetector(
                 onTap: _attemptFaceId,
                 child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 20,
-                    vertical: 10,
-                  ),
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
                   decoration: BoxDecoration(
                     color: AppTheme.surfaceLight,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(
-                      color: AppTheme.primary.withValues(alpha: 0.3),
-                    ),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: AppTheme.primary.withValues(alpha: 0.3)),
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Icon(
-                        Icons.refresh_rounded,
-                        color: AppTheme.primary,
-                        size: 18,
-                      ),
-                      const SizedBox(width: 8),
+                      const Icon(Icons.face_rounded, color: AppTheme.primary, size: 17),
+                      const SizedBox(width: 6),
                       Text(
                         'Réessayer Face ID',
                         style: GoogleFonts.inter(
                           color: AppTheme.primary,
-                          fontSize: 13,
+                          fontSize: 12,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
@@ -409,118 +566,153 @@ class _AuthScreenState extends State<AuthScreen>
     );
   }
 
-  // ── Password Fallback (slides in like iPhone) ──
-  Widget _buildPasswordFallback() {
+  Widget _buildAuthForm() {
     return SlideTransition(
       position: _slideAnim,
       child: Container(
-        padding: const EdgeInsets.all(24),
+        padding: const EdgeInsets.all(20),
         decoration: AppTheme.glassCard,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              children: [
-                Container(
-                  width: 40,
-                  height: 40,
-                  decoration: BoxDecoration(
-                    color: AppTheme.primary.withValues(alpha: 0.1),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: const Icon(
-                    Icons.lock_outline_rounded,
-                    color: AppTheme.primary,
-                    size: 22,
+            Text(
+              _isRegisterMode ? 'Formulaire d\'inscription' : 'Connexion par identifiants',
+              style: GoogleFonts.inter(
+                color: AppTheme.textPrimary,
+                fontSize: 16,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+            const SizedBox(height: 14),
+
+            if (_errorMessage != null) ...[
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                margin: const EdgeInsets.only(bottom: 12),
+                decoration: BoxDecoration(
+                  color: AppTheme.pinkAccent.withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: AppTheme.pinkAccent.withValues(alpha: 0.4)),
+                ),
+                child: Text(
+                  _errorMessage!,
+                  style: GoogleFonts.inter(
+                    color: AppTheme.pinkAccent,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
-                const SizedBox(width: 12),
-                Text(
-                  'Connexion par mot de passe',
-                  style: GoogleFonts.inter(
-                    color: AppTheme.textPrimary,
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
+              ),
+            ],
+
+            Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _fieldLabel('Nom'),
+                      const SizedBox(height: 6),
+                      TextField(
+                        controller: _nomCtrl,
+                        style: GoogleFonts.inter(color: AppTheme.textPrimary, fontSize: 14),
+                        decoration: AppTheme.inputDecoration('Trabelsi'),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _fieldLabel('Prénom'),
+                      const SizedBox(height: 6),
+                      TextField(
+                        controller: _prenomCtrl,
+                        style: GoogleFonts.inter(color: AppTheme.textPrimary, fontSize: 14),
+                        decoration: AppTheme.inputDecoration('Mohamed'),
+                      ),
+                    ],
                   ),
                 ),
               ],
             ),
-            const SizedBox(height: 6),
-            Text(
-              'Entrez vos identifiants pour déverrouiller',
-              style: GoogleFonts.inter(
-                color: AppTheme.textSecondary,
-                fontSize: 13,
+            const SizedBox(height: 12),
+
+            if (_isRegisterMode) ...[
+              _fieldLabel('Matricule du bateau'),
+              const SizedBox(height: 6),
+              TextField(
+                controller: _matriculeCtrl,
+                style: GoogleFonts.inter(color: AppTheme.textPrimary, fontSize: 14),
+                decoration: AppTheme.inputDecoration('SF-8924'),
               ),
-            ),
-            const SizedBox(height: 20),
-            // Captain name
-            _fieldLabel('Nom du Capitaine'),
-            const SizedBox(height: 6),
-            TextField(
-              style: GoogleFonts.inter(
-                color: AppTheme.textPrimary,
-                fontSize: 14,
+              const SizedBox(height: 12),
+
+              _fieldLabel('Zone de départ (Port)'),
+              const SizedBox(height: 6),
+              DropdownButtonFormField<String>(
+                initialValue: _selectedZoneDepart,
+                decoration: AppTheme.inputDecoration('Choisir le port de départ'),
+                items: ApiService.tunisianZones.keys.map((zone) {
+                  return DropdownMenuItem(value: zone, child: Text(zone));
+                }).toList(),
+                onChanged: (val) {
+                  if (val != null) setState(() => _selectedZoneDepart = val);
+                },
               ),
-              decoration: AppTheme.inputDecoration('Capitaine Mohamed Trabelsi'),
-            ),
-            const SizedBox(height: 14),
-            // Password
+              const SizedBox(height: 12),
+            ],
+
             _fieldLabel('Mot de passe'),
             const SizedBox(height: 6),
             TextField(
+              controller: _passwordCtrl,
               obscureText: _obscurePass,
-              style: GoogleFonts.inter(
-                color: AppTheme.textPrimary,
-                fontSize: 14,
-              ),
+              style: GoogleFonts.inter(color: AppTheme.textPrimary, fontSize: 14),
               decoration: AppTheme.inputDecoration('••••••••••••').copyWith(
                 suffixIcon: IconButton(
                   icon: Icon(
-                    _obscurePass
-                        ? Icons.visibility_off_rounded
-                        : Icons.visibility_rounded,
+                    _obscurePass ? Icons.visibility_off_rounded : Icons.visibility_rounded,
                     color: AppTheme.textMuted,
                     size: 20,
                   ),
-                  onPressed: () =>
-                      setState(() => _obscurePass = !_obscurePass),
+                  onPressed: () => setState(() => _obscurePass = !_obscurePass),
                 ),
               ),
             ),
-            const SizedBox(height: 14),
-            // Confirm password
-            _fieldLabel('Confirmer le mot de passe'),
-            const SizedBox(height: 6),
-            TextField(
-              obscureText: _obscureConfirm,
-              style: GoogleFonts.inter(
-                color: AppTheme.textPrimary,
-                fontSize: 14,
-              ),
-              decoration: AppTheme.inputDecoration('••••••••••••').copyWith(
-                suffixIcon: IconButton(
-                  icon: Icon(
-                    _obscureConfirm
-                        ? Icons.visibility_off_rounded
-                        : Icons.visibility_rounded,
-                    color: AppTheme.textMuted,
-                    size: 20,
+
+            if (_isRegisterMode) ...[
+              const SizedBox(height: 12),
+              _fieldLabel('Confirmer le mot de passe'),
+              const SizedBox(height: 6),
+              TextField(
+                controller: _confirmPasswordCtrl,
+                obscureText: _obscureConfirm,
+                style: GoogleFonts.inter(color: AppTheme.textPrimary, fontSize: 14),
+                decoration: AppTheme.inputDecoration('••••••••••••').copyWith(
+                  suffixIcon: IconButton(
+                    icon: Icon(
+                      _obscureConfirm ? Icons.visibility_off_rounded : Icons.visibility_rounded,
+                      color: AppTheme.textMuted,
+                      size: 20,
+                    ),
+                    onPressed: () => setState(() => _obscureConfirm = !_obscureConfirm),
                   ),
-                  onPressed: () =>
-                      setState(() => _obscureConfirm = !_obscureConfirm),
                 ),
               ),
-            ),
-            const SizedBox(height: 20),
-            // Validate button
-            PrimaryButton(
-              text: 'Se connecter',
-              icon: Icons.login_rounded,
-              onPressed: () {
-                Navigator.pushReplacementNamed(context, '/permissions');
-              },
-            ),
+            ],
+
+            const SizedBox(height: 18),
+            _isLoading
+                ? const Center(child: CircularProgressIndicator())
+                : PrimaryButton(
+                    text: _isRegisterMode ? 'S\'inscrire & Continuer' : 'Se connecter & Continuer',
+                    icon: _isRegisterMode ? Icons.person_add_rounded : Icons.login_rounded,
+                    onPressed: _submitAuth,
+                  ),
           ],
         ),
       ),
@@ -538,9 +730,7 @@ class _AuthScreenState extends State<AuthScreen>
     );
   }
 
-  // ── Corner bracket helpers ──
-  List<Widget> _buildCorners(
-      Color color, double size, double thickness, double radius) {
+  List<Widget> _buildCorners(Color color, double size, double thickness, double radius) {
     Widget corner(Alignment a) {
       final isTop = a == Alignment.topLeft || a == Alignment.topRight;
       final isLeft = a == Alignment.topLeft || a == Alignment.bottomLeft;
@@ -574,9 +764,6 @@ class _AuthScreenState extends State<AuthScreen>
   }
 }
 
-// ══════════════════════════════════════════════════════════
-// CORNER BRACKET PAINTER
-// ══════════════════════════════════════════════════════════
 class CornerPainter extends CustomPainter {
   final bool isTop;
   final bool isLeft;
@@ -620,8 +807,7 @@ class CornerPainter extends CustomPainter {
     } else {
       path.moveTo(size.width, 0);
       path.lineTo(size.width, size.height - radius);
-      path.quadraticBezierTo(
-          size.width, size.height, size.width - radius, size.height);
+      path.quadraticBezierTo(size.width, size.height, size.width - radius, size.height);
       path.lineTo(0, size.height);
     }
 
