@@ -1,0 +1,12 @@
+# Variables secrètes
+.env
+
+# Environnement Python
+.venv/
+
+# Cache Python
+__pycache__/
+*.pyc
+
+# Base de données locale
+7outnet.db
