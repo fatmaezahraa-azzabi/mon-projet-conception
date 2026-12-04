@@ -5,18 +5,66 @@ import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:latlong2/latlong.dart';
+import 'package:latlong2/latlong.dart' show LatLng;
 
 import '../services/api_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/shared_widgets.dart';
 
 // ══════════════════════════════════════════════════════════
-// CARTE MARINE DE TUNISIE
+// CARTE MARINE DE TUNISIE (style photo1)
 // Fond bathymétrique Esri Ocean + balises OpenSeaMap (sans clé API),
-// position GPS réelle (geolocator), zones réelles depuis /api/zones,
-// itinéraire maritime & ouverture du Dashboard de la zone sélectionnée.
+// zones réelles (/api/zones), dernier point du bateau
+// (/api/sensors/values + /api/sensors/heartbeat), position GPS du
+// téléphone, itinéraire en ligne droite et ouverture du Dashboard.
+//
+// Règles d'affichage :
+//  • aucune position inventée : la carte démarre en vue monde et se
+//    centre sur la position GPS ou, à défaut, sur le bateau ;
+//  • une position (0, 0) est un GPS sans fix : zone et bateau sont ignorés ;
+//  • zone favorable = poisson vert (bleu quand sélectionnée), autre zone = ancre bleue.
 // ══════════════════════════════════════════════════════════
+
+const Color _kBlue = Color(0xFF1273B8);
+const Color _kSoftBlue = Color(0xFFEAF6FD);
+const Color _kBorder = Color(0xFFE8F4FC);
+
+/// Au-delà de ce délai (minutes), une mesure n'est plus considérée « en direct ».
+const int _kStaleMin = 30;
+
+/// (0, 0) = module GPS sans fix : jamais une vraie position de pêche.
+bool _validCoord(double? lat, double? lon) =>
+    lat != null &&
+    lon != null &&
+    lat.abs() <= 90 &&
+    lon.abs() <= 180 &&
+    !(lat == 0 && lon == 0);
+
+double _haversineKm(double lat1, double lon1, double lat2, double lon2) {
+  const earthKm = 6371.0;
+  final p1 = lat1 * math.pi / 180;
+  final p2 = lat2 * math.pi / 180;
+  final dLat = (lat2 - lat1) * math.pi / 180;
+  final dLon = (lon2 - lon1) * math.pi / 180;
+  final a = math.pow(math.sin(dLat / 2), 2) +
+      math.cos(p1) * math.cos(p2) * math.pow(math.sin(dLon / 2), 2);
+  return 2 * earthKm * math.asin(math.min(1.0, math.sqrt(a.toDouble())));
+}
+
+/// Génère un nom maritime lisible (ex. « Au large de Sousse ») si la zone
+/// est proche d'un port tunisien connu, sinon « Zone #id ».
+String _resolveZoneName(int id, double lat, double lon) {
+  String? nearestPort;
+  double minKm = 85.0; // rayon max 85 km autour d'un port de référence
+  for (final entry in ApiService.tunisianZones.entries) {
+    final dKm = _haversineKm(lat, lon, entry.value[0], entry.value[1]);
+    if (dKm < minKm) {
+      minKm = dKm;
+      nearestPort = entry.key;
+    }
+  }
+  return nearestPort != null ? 'Au large de $nearestPort' : 'Zone #$id';
+}
 
 class _ZoneCarte {
   final int idZone;
@@ -59,7 +107,12 @@ class _ZoneCarte {
         'date_heure': dateHeure?.toIso8601String() ?? '',
       };
 
-  factory _ZoneCarte.fromJson(Map<String, dynamic> z) {
+  /// Retourne null si la zone n'a pas de position exploitable (rien n'est inventé).
+  static _ZoneCarte? tryParse(Map<String, dynamic> z) {
+    final lat = (z['latitude'] as num?)?.toDouble();
+    final lon = (z['longitude'] as num?)?.toDouble();
+    if (!_validCoord(lat, lon)) return null;
+
     final id = (z['id_zone'] as num?)?.toInt() ?? 0;
     final rawDate = z['date_heure'] as String?;
     final parsedDate = rawDate != null ? DateTime.tryParse(rawDate) : null;
@@ -70,9 +123,9 @@ class _ZoneCarte {
     return _ZoneCarte(
       idZone: id,
       idBateau: z['id_bateau'] as String? ?? '',
-      nom: 'Zone #$id',
-      latitude: (z['latitude'] as num?)?.toDouble() ?? 34.7352,
-      longitude: (z['longitude'] as num?)?.toDouble() ?? 11.3120,
+      nom: _resolveZoneName(id, lat!, lon!),
+      latitude: lat,
+      longitude: lon,
       temperature: (z['temperature'] as num?)?.toDouble() ?? 0.0,
       profondeur: (z['profondeur'] as num?)?.toDouble() ?? 0.0,
       nombrePoissons: (z['nombre_poissons'] as num?)?.toInt() ?? 0,
@@ -131,7 +184,7 @@ class _MapScreenState extends State<MapScreen> {
   bool _followBoat = true;
   String? _error;
 
-  // Bateau de l'utilisateur connecté (dernière position transmise par /api/sensors/values).
+  // Bateau de l'utilisateur connecté : dernier point transmis par son nœud.
   LatLng? _boatPosition;
   String? _boatName;
   int? _boatFraicheurMin;
@@ -146,10 +199,8 @@ class _MapScreenState extends State<MapScreen> {
   @override
   void initState() {
     super.initState();
-    // Centre initial sur le port de départ du pêcheur (ou Tunisie par défaut).
-    final startCoords =
-        ApiService.tunisianZones[ApiService.zoneDepart] ?? [34.7352, 11.3120];
-    _origin = LatLng(startCoords[0], startCoords[1]);
+    // Aucune position inventée : démarre en vue monde puis se centre sur GPS / bateau.
+    _origin = const LatLng(0, 0);
     _boatName = ApiService.matricule;
 
     _loadZones();
@@ -171,17 +222,20 @@ class _MapScreenState extends State<MapScreen> {
     super.dispose();
   }
 
-  // ── Chargement des zones depuis GET /api/zones ──
+  // ── Zones : GET /api/zones (lève une exception si offline / 401) ──
   Future<void> _loadZones() async {
     setState(() {
       _loading = true;
       _error = null;
     });
     try {
-      final rawZones = await ApiService.getZones(limit: 100);
+      final rawZones = await ApiService.getZonesOrThrow(limit: 100);
       if (!mounted) return;
 
-      final parsed = rawZones.map(_ZoneCarte.fromJson).toList(growable: false);
+      final parsed = rawZones
+          .map(_ZoneCarte.tryParse)
+          .whereType<_ZoneCarte>()
+          .toList(growable: false);
       setState(() {
         _zones = parsed;
         _offline = false;
@@ -198,7 +252,8 @@ class _MapScreenState extends State<MapScreen> {
       if (!mounted) return;
       setState(() {
         _offline = true;
-        _error = 'Connexion indisponible. Impossible de charger les zones en direct.';
+        _error =
+            'Connexion indisponible. Impossible de charger les zones en direct.';
         _zones = const [];
       });
     } finally {
@@ -206,34 +261,35 @@ class _MapScreenState extends State<MapScreen> {
     }
   }
 
-  // ── Bateau réel depuis /api/sensors/values et /api/sensors/heartbeat ──
+  // ── Bateau : dernier point reçu (/api/sensors/values + /api/sensors/heartbeat) ──
   Future<void> _loadBoat() async {
+    Map<String, dynamic>? values;
+    Map<String, dynamic>? hb;
     try {
-      final values = await ApiService.getSensorValues();
-      final hb = await ApiService.getHeartbeat();
-      if (!mounted) return;
+      values = await ApiService.getSensorValues();
+    } catch (_) {}
+    try {
+      hb = await ApiService.getHeartbeat();
+    } catch (_) {}
+    if (!mounted) return;
 
-      final lat = (values?['latitude'] as num?)?.toDouble();
-      final lon = (values?['longitude'] as num?)?.toDouble();
-      final rawTs =
-          (hb?['last_seen'] as String?) ?? (values?['timestamp'] as String?);
-      final parsedTs = rawTs != null ? DateTime.tryParse(rawTs) : null;
-      final fresh = parsedTs != null
-          ? DateTime.now().toUtc().difference(parsedTs.toUtc()).inMinutes
-          : null;
+    final lat = (values?['latitude'] as num?)?.toDouble();
+    final lon = (values?['longitude'] as num?)?.toDouble();
+    final rawTs =
+        (hb?['last_seen'] as String?) ?? (values?['timestamp'] as String?);
+    final parsedTs = rawTs != null ? DateTime.tryParse(rawTs) : null;
+    final fresh = parsedTs != null
+        ? DateTime.now().toUtc().difference(parsedTs.toUtc()).inMinutes
+        : null;
 
-      setState(() {
-        _boatName = ApiService.matricule ?? 'Mon bateau';
-        _boatFraicheurMin = fresh != null && fresh < 0 ? 0 : fresh;
-        _boatPosition =
-            (lat != null && lon != null) ? LatLng(lat, lon) : null;
-      });
-      if (!_centeredOnBoat && !_hasFix && _boatPosition != null) {
-        _centeredOnBoat = true;
-        _moveToBoat();
-      }
-    } catch (_) {
-      // Pas de session ou serveur injoignable : aucun marqueur bateau inventé.
+    setState(() {
+      _boatName = ApiService.matricule ?? 'Mon bateau';
+      _boatFraicheurMin = fresh != null && fresh < 0 ? 0 : fresh;
+      _boatPosition = _validCoord(lat, lon) ? LatLng(lat!, lon!) : null;
+    });
+    if (!_centeredOnBoat && !_hasFix && _boatPosition != null) {
+      _centeredOnBoat = true;
+      _moveToBoat();
     }
   }
 
@@ -249,10 +305,10 @@ class _MapScreenState extends State<MapScreen> {
   }
 
   int get _favorables => _zones.where((zone) => zone.favorable).length;
-  int get _nonFavorables => _zones.where((zone) => !zone.favorable).length;
+  int get _autres => _zones.length - _favorables;
 
-  // ── Position GPS réelle via geolocator ──
-  Future<void> _initLocation() async {
+  // ── Position GPS du téléphone ──
+  Future<void> _initLocation({bool askPermission = false}) async {
     try {
       final serviceEnabled = await Geolocator.isLocationServiceEnabled();
       if (!mounted) return;
@@ -266,7 +322,7 @@ class _MapScreenState extends State<MapScreen> {
       }
 
       var permission = await Geolocator.checkPermission();
-      if (permission == LocationPermission.denied) {
+      if (permission == LocationPermission.denied && askPermission) {
         permission = await Geolocator.requestPermission();
       }
       if (!mounted) return;
@@ -276,21 +332,23 @@ class _MapScreenState extends State<MapScreen> {
         setState(() {
           _locating = false;
           _locationError =
-              'Localisation refusée. Autorisez le GPS pour vous situer.';
+              'Localisation désactivée. Autorisez le GPS pour vous situer.';
         });
         return;
       }
 
-      final lastKnown = await Geolocator.getLastKnownPosition();
-      if (lastKnown != null && mounted) {
-        setState(() {
-          _origin = LatLng(lastKnown.latitude, lastKnown.longitude);
-          _hasFix = true;
-          _locating = false;
-          _locationError = null;
-        });
-        _moveToOrigin(11.0);
-      }
+      try {
+        final lastKnown = await Geolocator.getLastKnownPosition();
+        if (lastKnown != null && mounted) {
+          setState(() {
+            _origin = LatLng(lastKnown.latitude, lastKnown.longitude);
+            _hasFix = true;
+            _locating = false;
+            _locationError = null;
+          });
+          _moveToOrigin(11.0);
+        }
+      } catch (_) {}
 
       final position = await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(
@@ -307,7 +365,7 @@ class _MapScreenState extends State<MapScreen> {
       });
       _moveToOrigin(11.5);
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || _hasFix) return;
       setState(() {
         _locating = false;
         _locationError =
@@ -321,7 +379,7 @@ class _MapScreenState extends State<MapScreen> {
       _locating = true;
       _locationError = null;
     });
-    await _initLocation();
+    await _initLocation(askPermission: true);
   }
 
   void _moveToOrigin([double zoom = 11.5]) {
@@ -353,13 +411,18 @@ class _MapScreenState extends State<MapScreen> {
       if (!mounted) return;
       if (_boatPosition != null) {
         _map.move(_boatPosition!, 11.5);
+      } else if (_zones.isNotEmpty) {
+        _map.move(
+          LatLng(_zones.first.latitude, _zones.first.longitude),
+          10.0,
+        );
       } else {
-        _toast('Position GPS indisponible. Vérifiez l\'autorisation.');
+        _toast('Position indisponible. Vérifiez l’autorisation GPS.');
       }
     }
   }
 
-  // ── Sélection et ouverture Dashboard de la zone ──
+  // ── Sélection et ouverture du Dashboard de la zone ──
   void _selectZone(_ZoneCarte zone) {
     setState(() {
       _selected = zone;
@@ -398,7 +461,6 @@ class _MapScreenState extends State<MapScreen> {
           });
         }
       } catch (_) {
-        // Si GPS indisponible mais position bateau disponible, on l'utilise.
         if (_boatPosition != null && mounted) {
           setState(() {
             _origin = _boatPosition!;
@@ -409,6 +471,12 @@ class _MapScreenState extends State<MapScreen> {
     }
 
     if (!mounted) return;
+    if (!_hasFix) {
+      setState(() => _routeLoading = false);
+      _toast('Position GPS indisponible : activez la localisation.');
+      return;
+    }
+
     final route = _localRoute(target);
     setState(() {
       _route = route;
@@ -609,10 +677,10 @@ class _MapScreenState extends State<MapScreen> {
             mapController: _map,
             options: MapOptions(
               initialCenter: _origin,
-              initialZoom: _defaultZoom,
-              minZoom: 3,
+              initialZoom: _hasFix ? _defaultZoom : 2.2,
+              minZoom: 2,
               maxZoom: 18,
-              onTap: (_, _) {
+              onTap: (_, __) {
                 if (_navigating) return;
                 setState(() {
                   _selected = null;
@@ -624,19 +692,14 @@ class _MapScreenState extends State<MapScreen> {
               TileLayer(
                 urlTemplate: _tileUrl,
                 userAgentPackageName: 'com.sevenoutnet.smartfish',
+                maxNativeZoom: _basemap == _Basemap.ocean ? 13 : 19,
               ),
-              if (_basemap == _Basemap.ocean)
-                TileLayer(
-                  urlTemplate:
-                      'https://server.arcgisonline.com/ArcGIS/rest/services/'
-                      'Ocean/World_Ocean_Reference/MapServer/tile/{z}/{y}/{x}',
-                  userAgentPackageName: 'com.sevenoutnet.smartfish',
-                ),
               if (_showSeamark)
                 TileLayer(
                   urlTemplate:
                       'https://tiles.openseamap.org/seamark/{z}/{x}/{y}.png',
                   userAgentPackageName: 'com.sevenoutnet.smartfish',
+                  maxNativeZoom: 18,
                 ),
               CircleLayer(
                 circles: _zones
@@ -645,8 +708,8 @@ class _MapScreenState extends State<MapScreen> {
                         point: LatLng(item.latitude, item.longitude),
                         radius: 650,
                         useRadiusInMeter: true,
-                        color: _zoneColor(item).withValues(alpha: 0.08),
-                        borderColor: _zoneColor(item).withValues(alpha: 0.3),
+                        color: _zoneColor(item).withValues(alpha: 0.06),
+                        borderColor: _zoneColor(item).withValues(alpha: 0.22),
                         borderStrokeWidth: 1.2,
                       ),
                     )
@@ -686,7 +749,7 @@ class _MapScreenState extends State<MapScreen> {
                   ..._zones.map(
                     (item) => Marker(
                       point: LatLng(item.latitude, item.longitude),
-                      width: 112,
+                      width: 118,
                       height: 64,
                       child: _zoneMarker(item),
                     ),
@@ -763,14 +826,22 @@ class _MapScreenState extends State<MapScreen> {
     );
   }
 
-  // ── Barre supérieure flottante ──
+  // ── Barre supérieure flottante (fidèle à photo1) ──
   Widget _topBar() {
+    final statusText = _loading
+        ? 'Chargement des zones…'
+        : _offline
+            ? 'Hors ligne · données indisponibles'
+            : _autres == 0
+                ? '$_favorables zone(s) favorable(s) en direct'
+                : '$_favorables favorable(s) · $_autres autre(s)';
+
     return Container(
       padding: const EdgeInsets.fromLTRB(10, 8, 6, 8),
       decoration: BoxDecoration(
         color: Colors.white.withValues(alpha: 0.97),
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: const Color(0xFFE8F4FC)),
+        border: Border.all(color: _kBorder),
         boxShadow: [
           BoxShadow(
             color: AppTheme.primary.withValues(alpha: 0.1),
@@ -787,7 +858,7 @@ class _MapScreenState extends State<MapScreen> {
             height: 34,
             fit: BoxFit.contain,
             filterQuality: FilterQuality.high,
-            errorBuilder: (_, _, _) => const LogoBadge(size: 32),
+            errorBuilder: (_, __, ___) => const LogoBadge(size: 32),
           ),
           const SizedBox(width: 8),
           Expanded(
@@ -821,12 +892,7 @@ class _MapScreenState extends State<MapScreen> {
                     const SizedBox(width: 5),
                     Flexible(
                       child: Text(
-                        _loading
-                            ? 'Chargement des zones…'
-                            : _offline
-                                ? 'Hors ligne · données indisponibles'
-                                : '$_favorables favorable${_favorables > 1 ? 's' : ''} · '
-                                    '$_nonFavorables autre${_nonFavorables > 1 ? 's' : ''}',
+                        statusText,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: GoogleFonts.inter(
@@ -975,7 +1041,7 @@ class _MapScreenState extends State<MapScreen> {
           decoration: BoxDecoration(
             color: Colors.white.withValues(alpha: 0.97),
             borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: const Color(0xFFE8F4FC)),
+            border: Border.all(color: _kBorder),
             boxShadow: [
               BoxShadow(
                 color: AppTheme.primary.withValues(alpha: 0.1),
@@ -988,7 +1054,7 @@ class _MapScreenState extends State<MapScreen> {
             mainAxisSize: MainAxisSize.min,
             children: [
               _zoomButton(Icons.add_rounded, 1),
-              Container(width: 22, height: 1, color: const Color(0xFFE8F4FC)),
+              Container(width: 22, height: 1, color: _kBorder),
               _zoomButton(Icons.remove_rounded, -1),
             ],
           ),
@@ -1008,7 +1074,7 @@ class _MapScreenState extends State<MapScreen> {
         try {
           _map.move(
             _map.camera.center,
-            (_map.camera.zoom + delta).clamp(3.0, 18.0).toDouble(),
+            (_map.camera.zoom + delta).clamp(2.0, 18.0).toDouble(),
           );
         } catch (_) {}
       },
@@ -1031,7 +1097,7 @@ class _MapScreenState extends State<MapScreen> {
           decoration: BoxDecoration(
             color: Colors.white.withValues(alpha: 0.97),
             shape: BoxShape.circle,
-            border: Border.all(color: const Color(0xFFE8F4FC)),
+            border: Border.all(color: _kBorder),
             boxShadow: [
               BoxShadow(
                 color: AppTheme.primary.withValues(alpha: 0.12),
@@ -1048,7 +1114,7 @@ class _MapScreenState extends State<MapScreen> {
 
   // ── Marqueurs ──
   Color _zoneColor(_ZoneCarte item) =>
-      item.favorable ? AppTheme.greenAccent : AppTheme.pinkAccent;
+      item.favorable ? AppTheme.greenAccent : _kBlue;
 
   Widget _userMarker() {
     return Stack(
@@ -1091,8 +1157,8 @@ class _MapScreenState extends State<MapScreen> {
   }
 
   Widget _boatMarker() {
-    final stale = (_boatFraicheurMin ?? 0) > 30;
-    final color = stale ? AppTheme.orangeAccent : AppTheme.primary;
+    final stale = (_boatFraicheurMin ?? 0) > _kStaleMin;
+    final color = stale ? AppTheme.orangeAccent : _kBlue;
     final name = _boatName == null || _boatName!.trim().isEmpty
         ? 'Mon bateau'
         : _boatName!.trim();
@@ -1132,8 +1198,8 @@ class _MapScreenState extends State<MapScreen> {
             ),
           ),
           Container(
-            width: 22,
-            height: 22,
+            width: 16,
+            height: 16,
             decoration: BoxDecoration(
               color: color,
               shape: BoxShape.circle,
@@ -1145,11 +1211,6 @@ class _MapScreenState extends State<MapScreen> {
                   spreadRadius: 2,
                 ),
               ],
-            ),
-            child: const Icon(
-              Icons.directions_boat_rounded,
-              color: Colors.white,
-              size: 12,
             ),
           ),
         ],
@@ -1228,10 +1289,14 @@ class _MapScreenState extends State<MapScreen> {
                 ),
               ],
             ),
-            child: Icon(
-              item.favorable ? Icons.set_meal_rounded : Icons.warning_rounded,
-              color: Colors.white,
-              size: selected ? 19 : 16,
+            child: Center(
+              child: item.favorable
+                  ? _FishGlyph(size: selected ? 20 : 17, eyeColor: color)
+                  : Icon(
+                      Icons.anchor_rounded,
+                      color: Colors.white,
+                      size: selected ? 19 : 16,
+                    ),
             ),
           ),
           const SizedBox(height: 3),
@@ -1387,7 +1452,7 @@ class _MapScreenState extends State<MapScreen> {
       decoration: BoxDecoration(
         color: Colors.white.withValues(alpha: 0.98),
         borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: const Color(0xFFE8F4FC)),
+        border: Border.all(color: _kBorder),
         boxShadow: [
           BoxShadow(
             color: AppTheme.primary.withValues(alpha: 0.12),
@@ -1438,9 +1503,9 @@ class _MapScreenState extends State<MapScreen> {
                 _loading
                     ? 'Les zones enregistrées et les mesures récentes sont en cours de chargement.'
                     : _zones.isEmpty
-                        ? 'Aucune zone enregistrée dans Supabase pour le moment.'
+                        ? 'Aucune zone enregistrée par votre bateau pour le moment.'
                         : (_hasFix
-                            ? 'Zones enregistrées depuis Supabase · Touchez une icône puis ouvrez son Dashboard.'
+                            ? 'Zones de pêche enregistrées et zones favorables · Touchez une icône pour voir ses mesures.'
                             : 'Activez la localisation pour afficher votre position et la distance.'),
                 style: GoogleFonts.inter(
                   color: AppTheme.textSecondary,
@@ -1457,51 +1522,69 @@ class _MapScreenState extends State<MapScreen> {
 
   Widget _selectedContent() {
     final item = _selected!;
-    final isStale = (item.fraicheurMin ?? 0) > 30;
+    final isStale = (item.fraicheurMin ?? 0) > _kStaleMin;
+    final title = item.favorable
+        ? '${isStale ? 'Zone non actualisée' : 'Zone favorable'} · ${item.nom}'
+        : 'Zone de pêche · ${item.nom}';
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Row(
           children: [
-            Container(
-              width: 40,
-              height: 40,
-              decoration: BoxDecoration(
-                color: isStale ? AppTheme.orangeAccent : _zoneColor(item),
-                shape: BoxShape.circle,
-              ),
-              child: Icon(
-                item.favorable ? Icons.set_meal_rounded : Icons.warning_rounded,
-                size: 21,
-                color: Colors.white,
-              ),
-            ),
-            const SizedBox(width: 11),
             Expanded(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '${item.favorable ? 'Zone favorable' : 'Zone non favorable'} · ${item.nom}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: GoogleFonts.inter(
-                      color: AppTheme.textPrimary,
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w800,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => _openZoneDashboard(item),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 40,
+                      height: 40,
+                      decoration: BoxDecoration(
+                        color: isStale ? AppTheme.orangeAccent : _zoneColor(item),
+                        shape: BoxShape.circle,
+                      ),
+                      child: Center(
+                        child: item.favorable
+                            ? const _FishGlyph(size: 21, eyeColor: Colors.white)
+                            : const Icon(
+                                Icons.anchor_rounded,
+                                size: 21,
+                                color: Colors.white,
+                              ),
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    _distanceLabel(item),
-                    style: GoogleFonts.inter(
-                      color: AppTheme.textSecondary,
-                      fontSize: 11.5,
+                    const SizedBox(width: 11),
+                    Expanded(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: GoogleFonts.inter(
+                              color: AppTheme.textPrimary,
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            _distanceLabel(item),
+                            style: GoogleFonts.inter(
+                              color: AppTheme.textSecondary,
+                              fontSize: 11.5,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
             Tooltip(
@@ -1509,7 +1592,7 @@ class _MapScreenState extends State<MapScreen> {
               child: GestureDetector(
                 onTap: () => _openZoneDashboard(item),
                 child: const Padding(
-                  padding: EdgeInsets.all(4),
+                  padding: EdgeInsets.all(6),
                   child: Icon(
                     Icons.open_in_new_rounded,
                     size: 18,
@@ -1525,7 +1608,7 @@ class _MapScreenState extends State<MapScreen> {
                 _navigating = false;
               }),
               child: const Padding(
-                padding: EdgeInsets.all(4),
+                padding: EdgeInsets.all(6),
                 child: Icon(
                   Icons.close_rounded,
                   size: 18,
@@ -1540,7 +1623,7 @@ class _MapScreenState extends State<MapScreen> {
         if (isStale) ...[
           const SizedBox(height: 6),
           Text(
-            'Données anciennes (${item.fraicheurMin} min).',
+            'Données trop anciennes (${item.fraicheurMin} min) : cette zone n’est pas affichée comme en direct.',
             style: GoogleFonts.inter(
               color: AppTheme.orangeAccent,
               fontSize: 10.5,
@@ -1548,7 +1631,7 @@ class _MapScreenState extends State<MapScreen> {
             ),
           ),
         ],
-        if (_route?.avertissement != null) ...[
+        if (_route != null) ...[
           const SizedBox(height: 6),
           Text(
             _route!.avertissement,
@@ -1566,21 +1649,13 @@ class _MapScreenState extends State<MapScreen> {
           children: [
             Expanded(
               child: _softButton(
-                _route == null ? 'Direction' : 'Recalculer',
+                _route == null ? 'Voir la direction' : 'Recalculer',
                 Icons.alt_route_rounded,
                 _routeLoading ? null : _computeRoute,
                 loading: _routeLoading,
               ),
             ),
-            const SizedBox(width: 6),
-            Expanded(
-              child: _softButton(
-                'Dashboard',
-                Icons.dashboard_rounded,
-                () => _openZoneDashboard(item),
-              ),
-            ),
-            const SizedBox(width: 6),
+            const SizedBox(width: 8),
             Expanded(child: _navButton()),
           ],
         ),
@@ -1591,11 +1666,11 @@ class _MapScreenState extends State<MapScreen> {
   String _distanceLabel(_ZoneCarte item) {
     final fresh = item.fraicheurMin;
     final freshText = fresh == null
-        ? 'Mesure enregistrée'
+        ? 'Aucune mesure récente'
         : fresh <= 0
-            ? 'Mesure à l’instant'
-            : 'Il y a $fresh min';
-    if (!_hasFix) return 'GPS inactif · $freshText';
+            ? 'Mise à jour: à l’instant'
+            : 'Mise à jour: il y a $fresh min';
+    if (!_hasFix) return 'Distance · GPS inactif · $freshText';
     final distance = _distanceNm(
       _origin.latitude,
       _origin.longitude,
@@ -1603,7 +1678,7 @@ class _MapScreenState extends State<MapScreen> {
       item.longitude,
     );
     final km = distance * 1.852;
-    return '${km.toStringAsFixed(1)} km · $freshText';
+    return 'Distance · ${km.toStringAsFixed(1)} km · $freshText';
   }
 
   Widget _conditionsLine(_ZoneCarte item) {
@@ -1614,7 +1689,7 @@ class _MapScreenState extends State<MapScreen> {
     ];
     return Text(
       parts.join(' · '),
-      maxLines: 2,
+      maxLines: 3,
       overflow: TextOverflow.ellipsis,
       style: GoogleFonts.inter(
         color: AppTheme.textSecondary,
@@ -1631,8 +1706,8 @@ class _MapScreenState extends State<MapScreen> {
       children: [
         Expanded(
           child: Text(
-            'Cap ${route.bearingDeg.round()}° · ${km.toStringAsFixed(1)} km '
-            '(${route.distanceNm.toStringAsFixed(1)} mn) · ~${route.dureeMin.round()} min',
+            'Direction: ${route.bearingDeg.round()}° · ${km.toStringAsFixed(1)} km '
+            '(${route.distanceNm.toStringAsFixed(1)} mn) · ~${route.dureeMin.round()} min · ligne droite',
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
             style: GoogleFonts.inter(
@@ -1667,7 +1742,7 @@ class _MapScreenState extends State<MapScreen> {
     bool loading = false,
   }) {
     return Material(
-      color: const Color(0xFFEAF6FD),
+      color: _kSoftBlue,
       borderRadius: BorderRadius.circular(22),
       child: InkWell(
         onTap: onTap,
@@ -1687,16 +1762,16 @@ class _MapScreenState extends State<MapScreen> {
                 : Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Icon(icon, size: 15, color: const Color(0xFF1273B8)),
-                      const SizedBox(width: 4),
+                      Icon(icon, size: 15, color: _kBlue),
+                      const SizedBox(width: 5),
                       Flexible(
                         child: Text(
                           label,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: GoogleFonts.inter(
-                            color: const Color(0xFF1273B8),
-                            fontSize: 11,
+                            color: _kBlue,
+                            fontSize: 11.5,
                             fontWeight: FontWeight.w700,
                           ),
                         ),
@@ -1732,15 +1807,15 @@ class _MapScreenState extends State<MapScreen> {
                     color: Colors.white,
                     size: 15,
                   ),
-                  const SizedBox(width: 4),
+                  const SizedBox(width: 5),
                   Flexible(
                     child: Text(
-                      _navigating ? 'Arrêter' : 'Naviguer',
+                      _navigating ? 'Arrêter' : 'Naviguer vers cette zone',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: GoogleFonts.inter(
                         color: Colors.white,
-                        fontSize: 11,
+                        fontSize: 11.5,
                         fontWeight: FontWeight.w700,
                       ),
                     ),
@@ -1785,7 +1860,7 @@ class _MapScreenState extends State<MapScreen> {
                     _layerTile(
                       sheetContext,
                       'Fond marin',
-                      'Bathymétrie Esri Ocean (sans clé API)',
+                      'Bathymétrie Esri Ocean',
                       _Basemap.ocean,
                       Icons.water_rounded,
                     ),
@@ -1801,7 +1876,7 @@ class _MapScreenState extends State<MapScreen> {
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
                       value: _showSeamark,
-                      activeThumbColor: AppTheme.primary,
+                      activeColor: AppTheme.primary,
                       onChanged: (value) {
                         setSheetState(() => _showSeamark = value);
                         setState(() => _showSeamark = value);
@@ -1814,7 +1889,7 @@ class _MapScreenState extends State<MapScreen> {
                         ),
                       ),
                       subtitle: Text(
-                        'Afficher les balises OpenSeaMap',
+                        'Afficher les repères de navigation',
                         style: GoogleFonts.inter(
                           color: AppTheme.textSecondary,
                           fontSize: 11.5,
@@ -1853,7 +1928,7 @@ class _MapScreenState extends State<MapScreen> {
           border: Border.all(
             color: selected
                 ? AppTheme.primary.withValues(alpha: 0.35)
-                : const Color(0xFFE8F4FC),
+                : _kBorder,
           ),
         ),
         child: Row(
@@ -1862,7 +1937,7 @@ class _MapScreenState extends State<MapScreen> {
               width: 38,
               height: 38,
               decoration: BoxDecoration(
-                color: selected ? Colors.white : const Color(0xFFEAF6FD),
+                color: selected ? Colors.white : _kSoftBlue,
                 borderRadius: BorderRadius.circular(10),
               ),
               child: Icon(icon, color: AppTheme.primary, size: 20),
@@ -1964,4 +2039,65 @@ class _MapScreenState extends State<MapScreen> {
       ),
     );
   }
+}
+
+// ── Pictogramme poisson (zones favorables) ──
+class _FishGlyph extends StatelessWidget {
+  final double size;
+  final Color color;
+  final Color eyeColor;
+
+  const _FishGlyph({
+    required this.size,
+    required this.eyeColor,
+    this.color = Colors.white,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return CustomPaint(
+      size: Size(size, size),
+      painter: _FishPainter(color: color, eyeColor: eyeColor),
+    );
+  }
+}
+
+class _FishPainter extends CustomPainter {
+  final Color color;
+  final Color eyeColor;
+
+  const _FishPainter({required this.color, required this.eyeColor});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+    final fill = Paint()
+      ..color = color
+      ..style = PaintingStyle.fill;
+
+    final body = Path()
+      ..moveTo(w * 0.04, h * 0.5)
+      ..quadraticBezierTo(w * 0.30, h * 0.10, w * 0.66, h * 0.5)
+      ..quadraticBezierTo(w * 0.30, h * 0.90, w * 0.04, h * 0.5)
+      ..close();
+    canvas.drawPath(body, fill);
+
+    final tail = Path()
+      ..moveTo(w * 0.60, h * 0.5)
+      ..lineTo(w * 0.96, h * 0.22)
+      ..lineTo(w * 0.96, h * 0.78)
+      ..close();
+    canvas.drawPath(tail, fill);
+
+    canvas.drawCircle(
+      Offset(w * 0.22, h * 0.45),
+      w * 0.06,
+      Paint()..color = eyeColor,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _FishPainter old) =>
+      old.color != color || old.eyeColor != eyeColor;
 }

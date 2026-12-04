@@ -306,18 +306,26 @@ class ApiService {
   // 7. ZONES (historique GPS + capteurs)  GET /api/zones?limit=N
   //    Reçoit : liste de ZoneOut
   // ---------------------------------------------------------------------------
+  static Future<List<Map<String, dynamic>>> getZonesOrThrow({
+    int limit = 100,
+  }) async {
+    final response = await http
+        .get(
+          Uri.parse('$_baseUrl/api/zones?limit=$limit'),
+          headers: _authHeaders,
+        )
+        .timeout(const Duration(seconds: 10));
+
+    if (response.statusCode == 200) {
+      final list = jsonDecode(response.body) as List<dynamic>;
+      return list.cast<Map<String, dynamic>>();
+    }
+    throw Exception('Erreur serveur (${response.statusCode})');
+  }
+
   static Future<List<Map<String, dynamic>>> getZones({int limit = 50}) async {
     try {
-      final response = await http
-          .get(
-            Uri.parse('$_baseUrl/api/zones?limit=$limit'),
-            headers: _authHeaders,
-          )
-          .timeout(const Duration(seconds: 10));
-      if (response.statusCode == 200) {
-        final list = jsonDecode(response.body) as List<dynamic>;
-        return list.cast<Map<String, dynamic>>();
-      }
+      return await getZonesOrThrow(limit: limit);
     } catch (_) {}
     return [];
   }
